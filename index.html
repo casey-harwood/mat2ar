@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AR Flow Viewer</title>
+<style>
+  :root { --bg:#101318; --panel:rgba(18,21,27,.86); --line:rgba(255,255,255,.14); --fg:#e8edf3; --mute:#9aa6b5; --acc:#4ea1ff; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; overflow:hidden; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+  #overlay { position:fixed; inset:0; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; padding:max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); }
+  #overlay > * { pointer-events:auto; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px 12px; backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); }
+  #top { display:flex; justify-content:space-between; gap:10px; align-items:flex-start; }
+  #title b { display:block; font-size:16px; } #title span { color:var(--mute); font-size:12.5px; }
+  #bottom { display:flex; flex-direction:column; gap:8px; max-width:640px; width:100%; margin:0 auto; }
+  .row { display:flex; gap:8px; align-items:center; }
+  button, .btn { background:rgba(255,255,255,.08); color:var(--fg); border:1px solid var(--line); border-radius:9px; min-width:44px; height:44px; padding:0 12px; font:inherit; font-size:16px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; justify-content:center; }
+  button.primary, .btn.primary { background:var(--acc); color:#04111f; border-color:var(--acc); font-weight:650; }
+  input[type=range] { flex:1; accent-color:var(--acc); height:32px; }
+  #frameLabel { color:var(--mute); font-variant-numeric:tabular-nums; font-size:12.5px; white-space:nowrap; text-align:right; }
+  input[type=range] { min-width:0; }
+  @media (max-width:520px) { #bottom button { min-width:40px; padding:0 8px; } #frameLabel .t { display:none; } }
+  #layers { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { display:inline-flex; align-items:center; gap:6px; height:34px; padding:0 10px; border-radius:17px; border:1px solid var(--line); background:rgba(255,255,255,.06); font-size:13px; cursor:pointer; user-select:none; }
+  .chip i { width:10px; height:10px; border-radius:50%; display:inline-block; }
+  .chip.off { opacity:.4; text-decoration:line-through; }
+  #arTools { display:none; } body.in-ar #arTools { display:flex; }
+  body.in-ar #arEntry, body.in-ar #qrBox { display:none !important; }
+  #hint { text-align:center; color:var(--fg); font-weight:600; text-shadow:0 1px 3px #000; display:none; }
+  body.in-ar #hint.show { display:block; }
+  #qrBox { display:none; text-align:center; } #qrBox img { width:132px; height:132px; background:#fff; border-radius:8px; padding:4px; display:block; margin:0 auto 4px; }
+  #qrBox span { font-size:11.5px; color:var(--mute); }
+  #arEntry a[rel=ar] img { height:44px; display:block; }
+  #loading { position:fixed; inset:0; display:grid; place-items:center; color:var(--mute); }
+  @media (max-width:520px) { #title span { display:none; } }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="loading">Loading scene…</div>
+<div id="overlay">
+  <div id="top">
+    <div id="title" class="panel"><b id="tTitle"></b><span id="tDesc"></span></div>
+    <div id="qrBox" class="panel"><img id="qrImg" alt="QR code"><span>Scan to open in AR</span></div>
+  </div>
+  <div id="hint">Move your phone slowly to find the floor, then tap to place</div>
+  <div id="bottom">
+    <div id="arTools" class="panel row" style="flex-wrap:wrap">
+      <button id="replace" title="pick a new spot">⌖ Move</button>
+      <button id="rotL" title="rotate left">⟲</button>
+      <button id="rotR" title="rotate right">⟳</button>
+      <span style="color:var(--mute);font-size:12px">size</span>
+      <input type="range" id="arScale" min="-3" max="1.5" step="0.05" value="0" title="scale (log)">
+      <span id="arScaleLabel" style="font-size:12px;min-width:36px">1×</span>
+      <button id="exitAR">Exit AR</button>
+    </div>
+    <div class="panel" style="display:flex;flex-direction:column;gap:8px">
+      <div class="row">
+        <button id="pPrev" aria-label="step back">⏮</button>
+        <button id="pPlay" aria-label="play / pause">▶</button>
+        <button id="pNext" aria-label="step forward">⏭</button>
+        <input type="range" id="pSlider" min="0" max="0" value="0" aria-label="frame">
+        <span id="frameLabel"></span>
+      </div>
+      <div id="layers"></div>
+      <div id="arEntry" class="row"></div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from './three.bundle.js';
+const { OrbitControls, GLTFLoader, RoomEnvironment } = THREE;
+
+const $ = id => document.getElementById(id);
+const fmt = v => Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(2) : +(+v).toPrecision(3);
+const meta = await fetch('viewer.json').then(r => r.json()).catch(() => ({}));
+document.title = meta.title || 'AR Flow Viewer';
+$('tTitle').textContent = meta.title || ''; $('tDesc').textContent = meta.description || '';
+
+// ---------------------------------------------------------------- three
+const canvas = $('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.xr.enabled = true;
+const scene = new THREE.Scene();
+const bg = new THREE.Color(0x101318); scene.background = bg;
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const sun = new THREE.DirectionalLight(0xffffff, 1.0); sun.position.set(2, 4, 3); scene.add(sun);
+const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 100); camera.position.set(1.6, 1.2, 1.8);
+const controls = new OrbitControls(camera, canvas); controls.enableDamping = true; controls.target.set(0, 0.4, 0);
+const grid = new THREE.GridHelper(4, 40, 0x38404c, 0x232932); scene.add(grid);
+
+const content = new THREE.Group(); scene.add(content);   // placement transform in AR
+const reticle = new THREE.Mesh(new THREE.RingGeometry(0.08, 0.1, 40).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+reticle.matrixAutoUpdate = false; reticle.visible = false; scene.add(reticle);
+
+function resize() { renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+
+// ---------------------------------------------------------------- scene + player
+const gltf = await new GLTFLoader().loadAsync('scene.glb', e => { if (e.total) $('loading').textContent = `Loading scene… ${Math.round(100 * e.loaded / e.total)}%`; });
+$('loading').remove();
+content.add(gltf.scene);
+const root = gltf.scene.getObjectByName('mat2ar_root');
+const M = root.userData.mat2ar;
+const layers = root.children.map((node, i) => ({ node, meta: M.layers[i], visible: M.layers[i].visible !== false }));
+layers.forEach(l => l.node.traverse(o => { if (o.isMesh && l.meta.opacity < 1) { o.material.transparent = true; o.material.depthWrite = false; o.renderOrder = 1; } }));
+{ const box = new THREE.Box3().setFromObject(gltf.scene), c = box.getCenter(new THREE.Vector3()), s = box.getSize(new THREE.Vector3()).length();
+  controls.target.copy(c); camera.position.copy(c).add(new THREE.Vector3(.7, .45, .9).multiplyScalar(s * Math.max(1, 1.2 / camera.aspect))); }
+
+const P = { frame: 0, playing: false, acc: 0 };
+function setFrame(i) {
+  const n = M.n_frames; P.frame = ((i % n) + n) % n;
+  for (const l of layers) {
+    l.node.visible = l.visible;
+    l.node.children.forEach(ch => { ch.scale.set(1, 1, 1); ch.visible = l.meta.static || ch.userData.frame === P.frame; });
+  }
+  $('pSlider').value = P.frame;
+  $('frameLabel').innerHTML = `${P.frame + 1}/${n}<span class="t"> · t=${fmt(M.times[P.frame])}</span>`;
+}
+$('pSlider').max = M.n_frames - 1;
+const play = on => { P.playing = on; $('pPlay').textContent = on ? '⏸' : '▶'; };
+$('pPlay').onclick = () => play(!P.playing);
+$('pPrev').onclick = () => { play(false); setFrame(P.frame - 1); };
+$('pNext').onclick = () => { play(false); setFrame(P.frame + 1); };
+$('pSlider').oninput = e => { play(false); setFrame(+e.target.value); };
+layers.forEach(l => {
+  const c = document.createElement('span'); c.className = 'chip' + (l.visible ? '' : ' off');
+  c.innerHTML = `<i style="background:${l.meta.color || '#ccc'}"></i>${l.meta.name}`;
+  c.onclick = () => { l.visible = !l.visible; c.classList.toggle('off', !l.visible); setFrame(P.frame); };
+  $('layers').appendChild(c);
+});
+if (M.n_frames <= 1) ['pPrev', 'pPlay', 'pNext', 'pSlider', 'frameLabel'].forEach(id => $(id).style.display = 'none');
+setFrame(0); play(M.n_frames > 1);
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); $('pPlay').click(); } if (e.code === 'ArrowLeft') $('pPrev').click(); if (e.code === 'ArrowRight') $('pNext').click(); });
+
+// ---------------------------------------------------------------- AR entry
+const xrOK = navigator.xr && await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
+const quickLookOK = document.createElement('a').relList.supports('ar');
+const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent));
+
+if (xrOK) {
+  const b = document.createElement('button'); b.className = 'primary'; b.style.flex = '1'; b.textContent = 'View in your space (AR)';
+  b.onclick = startAR; $('arEntry').appendChild(b);
+} else if (quickLookOK && meta.usdz) {
+  // iOS AR Quick Look: the <a rel="ar"> must wrap an <img>
+  const label = encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="260" height="44"><rect width="260" height="44" rx="9" fill="#4ea1ff"/><text x="130" y="28" font-family="-apple-system,system-ui" font-size="16" font-weight="650" text-anchor="middle" fill="#04111f">View in your space (AR)</text></svg>`);
+  $('arEntry').innerHTML = `<a rel="ar" href="scene.usdz#allowsContentScaling=1"><img src="data:image/svg+xml,${label}" alt="View in AR"></a>
+    <span style="font-size:11.5px;color:var(--mute)">iPhone AR plays the animation on loop; layer/step controls work in this 3-D view.</span>`;
+} else {
+  $('arEntry').innerHTML = `<span style="font-size:12.5px;color:var(--mute)">${isMobile ? 'This browser can’t start AR. On Android use Chrome; on iPhone use Safari.' : 'Open this page on a phone to place the data in your room.'}</span>`;
+  if (!isMobile) { $('qrBox').style.display = 'block'; $('qrImg').src = 'qr.svg'; $('qrImg').onerror = () => $('qrBox').remove(); }
+}
+
+// ---------------------------------------------------------------- WebXR (Android Chrome)
+let hitSource = null, placed = false, arYaw = 0, arScale = 1;
+const overlay = $('overlay');
+// taps on the UI must not also place/move the model
+overlay.addEventListener('beforexrselect', e => { if (e.target !== overlay) e.preventDefault(); });
+
+function applyPlacement() { content.rotation.y = arYaw; content.scale.setScalar(arScale); }
+async function startAR() {
+  const session = await navigator.xr.requestSession('immersive-ar', {
+    requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay', 'local-floor'], domOverlay: { root: overlay } });
+  renderer.xr.setReferenceSpaceType('local');
+  await renderer.xr.setSession(session);
+  document.body.classList.add('in-ar'); $('hint').classList.add('show');
+  scene.background = null; grid.visible = false; content.visible = false; placed = false;
+  const viewer = await session.requestReferenceSpace('viewer');
+  hitSource = await session.requestHitTestSource({ space: viewer });
+  session.addEventListener('select', () => {
+    if (!reticle.visible || placed) return;
+    content.position.setFromMatrixPosition(reticle.matrix);
+    // face the user
+    const cam = renderer.xr.getCamera(); const d = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld).sub(content.position);
+    arYaw = Math.atan2(d.x, d.z); applyPlacement();
+    content.visible = true; placed = true; reticle.visible = false; $('hint').classList.remove('show');
+  });
+  session.addEventListener('end', () => {
+    hitSource = null; document.body.classList.remove('in-ar'); $('hint').classList.remove('show');
+    scene.background = bg; grid.visible = true; content.visible = true;
+    content.position.set(0, 0, 0); content.rotation.set(0, 0, 0); content.scale.setScalar(1); resize();
+  });
+}
+$('exitAR').onclick = () => renderer.xr.getSession()?.end();
+$('replace').onclick = () => { placed = false; content.visible = false; $('hint').classList.add('show'); };
+$('rotL').onclick = () => { arYaw += Math.PI / 12; applyPlacement(); };
+$('rotR').onclick = () => { arYaw -= Math.PI / 12; applyPlacement(); };
+$('arScale').oninput = e => { arScale = 2 ** +e.target.value; $('arScaleLabel').textContent = `${fmt(arScale)}×`; applyPlacement(); };
+
+// ---------------------------------------------------------------- loop
+const clock = new THREE.Clock();
+renderer.setAnimationLoop((t, frame) => {
+  const dt = clock.getDelta();
+  if (P.playing && M.n_frames > 1) { P.acc += dt * M.fps; while (P.acc >= 1) { P.acc -= 1; setFrame(P.frame + 1); } }
+  if (frame && hitSource && !placed) {
+    const hits = frame.getHitTestResults(hitSource);
+    const ref = renderer.xr.getReferenceSpace();
+    if (hits.length) { reticle.visible = true; reticle.matrix.fromArray(hits[0].getPose(ref).transform.matrix); }
+    else reticle.visible = false;
+  }
+  if (!renderer.xr.isPresenting) controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

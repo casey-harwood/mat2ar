@@ -1,0 +1,51 @@
+{
+  "frames": {
+    "start": 0,
+    "stop": null,
+    "stride": 1
+  },
+  "playback_fps": 8,
+  "scene": {
+    "units_to_m": 0.001,
+    "up_axis": "z",
+    "center": "floor",
+    "fit_size_m": 1.0
+  },
+  "derived": {
+    "Qcrit": "Q(u,v,w)",
+    "speed": "mag(u,v,w)"
+  },
+  "layers": [
+    {
+      "type": "iso",
+      "name": "vortex_core",
+      "field": "omega",
+      "isovalue": 20,
+      "color": "#3fa7ff",
+      "opacity": 0.9,
+      "color_by": "p",
+      "cmap": "coolwarm",
+      "step": 1,
+      "clim": [
+        -2000,
+        0
+      ]
+    },
+    {
+      "type": "iso",
+      "name": "Q_shell",
+      "field": "Qcrit",
+      "isovalue": 5,
+      "color": "#ffb000",
+      "opacity": 0.35,
+      "step": 1
+    },
+    {
+      "type": "mesh",
+      "name": "plate",
+      "mesh": "plate",
+      "color": "#bbbbbb",
+      "opacity": 1.0
+    }
+  ]
+}
